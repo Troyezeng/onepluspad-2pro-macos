@@ -371,7 +371,8 @@ static int layoutToken(pid_t owner) {
     ErhaiOskRise rise;
     __weak id focus;  // the controller of the client that has it
     NSRect caret;     // where, empty when the client does not tell
-    unsigned looks;   // still to come after a finger
+    ErhaiOskFocus query;
+    unsigned looks, obsoleteLooks;  // Only probes from the current interaction can account for a mouse event.
 }
 
 @synthesize interaction;
@@ -431,7 +432,7 @@ static int layoutToken(pid_t owner) {
     mice = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
         if (self.padActive) return;
         if (event.subtype == NSEventSubtypeTabletPoint) [self touchedElsewhere];
-        else if (!self->looks) erhai_osk_pressed(&self->rise, true);
+        else if (self->looks == self->obsoleteLooks) erhai_osk_pressed(&self->rise, true);
     }];
     if (desktop) watchScreenshotKeys(^{ [self takeScreenshot]; });
     if (notify_register_check([NSString stringWithFormat:@ERHAI_OSK_SEEN_FORMAT, getuid()].UTF8String, &seenToken))
@@ -665,6 +666,7 @@ static void clearKeys(void *context) {
 
 - (void)letGo {
     ++interaction;
+    obsoleteLooks = looks;
     armed = false;
     iconFinger = nil;
     pad_disconnect(&pointer, &pad, clearKeys, (__bridge void *)self);
@@ -710,23 +712,28 @@ static void clearKeys(void *context) {
     if (rise.up != shown) [self settleAfter:0];
     if (rise.mode != ERHAI_OSK_AUTO) return;
     IMKInputController *controller = focus;
-    const BOOL asks = !rise.up && rise.text;
+    const uint64_t serial = query.serial;
+    const BOOL asks = controller && erhai_osk_ask_selection(rise, query);
     const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
+    if (!erhai_osk_current(began, interaction)) return;
     for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
         ++looks;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             --self->looks;
-            if (!erhai_osk_current(began, self->interaction)) return;
+            if (!erhai_osk_current(began, self->interaction)) {
+                --self->obsoleteLooks;
+                return;
+            }
             const pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
             NSAppleEventDescriptor *nothing = [NSAppleEventDescriptor
                 appleEventWithEventClass:kASAppleScriptSuite eventID:kASLaunchEvent
                         targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
                                 returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
-            if (!asks || self->rise.up || self->focus != controller) return;
+            if (!asks || self->rise.up || self->focus != controller || serial != self->query.serial) return;
             const NSRange now = controller.client.selectedRange;
             const BOOL blank = !controller.client.length;
-            if (!erhai_osk_current(began, self->interaction) || self->focus != controller) return;
+            if (!erhai_osk_current(began, self->interaction) || self->focus != controller || serial != self->query.serial) return;
             erhai_osk_looked(&self->rise, now.length, !NSEqualRanges(now, before), blank);
             if (self->rise.up) [self settleAfter:0];
         });
@@ -735,19 +742,21 @@ static void clearKeys(void *context) {
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
     focus = controller;
-    const uint64_t began = interaction;
+    query.pending = true;
+    const uint64_t serial = ++query.serial, began = interaction;
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!erhai_osk_current(began, self->interaction)) return;
-        if (self->focus != controller) return;
+        if (self->focus != controller || serial != self->query.serial) return;
         NSRect latest = NSZeroRect;
         [client attributesForCharacterIndex:0 lineHeightRectangle:&latest];
         // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
         const BOOL text = client.length != INT_MAX && ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
-        if (!erhai_osk_current(began, self->interaction) || self->focus != controller) return;
+        if (self->focus != controller ||
+            !erhai_osk_update_focus(&self->query, serial, &self->rise, text, began, self->interaction)) return;
         self->caret = latest;
-        erhai_osk_focused(&self->rise, text);
-        [self settleAfter:self->rise.up ? 0 : kNextField];
+        // A late caret can reposition the keyboard we returned to, but cannot reopen a hidden one.
+        if (erhai_osk_current(began, self->interaction) || (self->shown && self->rise.up && !self->pointer))
+            [self settleAfter:self->rise.up ? 0 : kNextField];
     });
 }
 
@@ -755,6 +764,8 @@ static void clearKeys(void *context) {
     // The next client may enter before this one leaves.
     if (focus != controller) return;
     focus = nil;
+    ++query.serial;
+    query.pending = false;
     caret = NSZeroRect;
     erhai_osk_focused(&rise, false);
     [self settleAfter:rise.up ? 0 : kNextField];
@@ -880,7 +891,12 @@ static void clearKeys(void *context) {
     if (raise) {
         NSRect place = screen.frame;
         const CGFloat across = place.size.width, tall = place.size.height;
-        const BOOL halves = !pointer && split && across > tall;
+        const enum ErhaiRightPanel right = erhai_osk_right_panel(self.padActive, split, across > tall, shown);
+        const BOOL halves = right != ERHAI_RIGHT_OUT;
+        if (!halves) {
+            [panels[1] orderOut:nil];
+            [views[1].layer removeAnimationForKey:@"slide"];
+        }
         place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
         // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
         atTop = rise.mode == ERHAI_OSK_ALWAYS ||
@@ -890,11 +906,12 @@ static void clearKeys(void *context) {
         views[1].part = kTouchRightHalf;
         if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
         [panels[0] setFrame:place display:YES];
-        place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
-        place.origin.x = NSMaxX(screen.frame) - place.size.width;
-        [panels[1] setFrame:place display:YES];
-        if (shown && !halves) [panels[1] orderOut:nil];
-        else if (shown) [panels[1] orderFrontRegardless];
+        if (halves) {
+            place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
+            place.origin.x = NSMaxX(screen.frame) - place.size.width;
+            [panels[1] setFrame:place display:YES];
+            if (right == ERHAI_RIGHT_FRONT) [panels[1] orderFrontRegardless];
+        }
     }
     if (raise == shown && !slides) return [self publishLayout:generation];
     shown = raise;
@@ -905,7 +922,7 @@ static void clearKeys(void *context) {
     [CATransaction setCompletionBlock:^{ [self didSlide:batch]; }];
 
     for (KeyView *view in views) {
-        if (view == views[1] && views[0].part != kTouchLeftHalf && !view.window.visible) continue;
+        if (view == views[1] && views[0].part != kTouchLeftHalf) continue;
         CALayer *layer = view.layer;
         const CGFloat height = view.frame.size.height, below = layer.superlayer.contentsAreFlipped ? height : -height;
         const CGFloat away = atTop ? -below : below;

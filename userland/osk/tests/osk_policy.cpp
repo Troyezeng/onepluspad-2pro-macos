@@ -197,6 +197,49 @@ static void testSystemKeyboard() {
     }
 }
 
+static void testInterruptedHide() {
+    assert(erhai_osk_right_panel(false, true, true, true) == ERHAI_RIGHT_FRONT);
+    // A split keyboard can still be sliding out with shown=false and both windows visible.
+    for (bool shown : {false, true}) {
+        assert(erhai_osk_right_panel(true, true, true, shown) == ERHAI_RIGHT_OUT);
+        assert(erhai_osk_right_panel(false, true, false, shown) == ERHAI_RIGHT_OUT);
+        assert(erhai_osk_right_panel(false, false, true, shown) == ERHAI_RIGHT_OUT);
+        assert(erhai_osk_right_panel(false, true, true, shown) == (shown ? ERHAI_RIGHT_FRONT : ERHAI_RIGHT_SLIDE));
+    }
+}
+
+static void testPendingFocus() {
+    // A query launched before the switch still owns the caret after entry, Return or Hide.
+    for (bool returned : {false, true}) {
+        ErhaiOskRise rise = {ERHAI_OSK_AUTO, returned, false, false};
+        ErhaiOskFocus query = {1, true};
+        assert(erhai_osk_ask_selection(rise, query) == !returned);
+        assert(erhai_osk_update_focus(&query, 1, &rise, true, 1, 2));
+        assert(!query.pending && rise.text && rise.up == returned);
+        assert(erhai_osk_ask_selection(rise, query) == !returned);
+        if (!returned) {
+            erhai_osk_pressed(&rise, false);
+            erhai_osk_looked(&rise, false, false, false);
+            assert(!rise.up);
+            erhai_osk_looked(&rise, true, true, false);
+            assert(!rise.up);
+            erhai_osk_looked(&rise, false, true, false);
+            assert(rise.up);
+        }
+    }
+    ErhaiOskRise rise = {ERHAI_OSK_AUTO, false, false, false};
+    ErhaiOskFocus query = {3, true};
+    // The original controller has entered a second time. Discard the first reply even if the identity matches.
+    assert(!erhai_osk_update_focus(&query, 1, &rise, true, 1, 1));
+    assert(query.pending && !rise.text && !rise.up);
+    assert(erhai_osk_update_focus(&query, 3, &rise, true, 2, 2));
+    assert(rise.text && rise.up);
+    query.pending = true;
+    assert(erhai_osk_update_focus(&query, ++query.serial, &rise, false, 2, 3));
+    assert(!rise.text && rise.up);
+    assert(!erhai_osk_update_focus(&query, query.serial, &rise, true, 3, 3));
+}
+
 static void testLayoutSnapshot() {
     const uint64_t whole = kLayoutCount + kLayoutWhole, halves = kLayoutCount + kLayoutSplit;
     const uint64_t far = whole + (uint64_t{kLayoutCount} << 32);
@@ -360,6 +403,8 @@ int main() {
     testSessionFields();
     testLockOrdering();
     testIcon();
+    testInterruptedHide();
+    testPendingFocus();
     testLayoutSnapshot();
     testDeviceClassification();
     testLetters();

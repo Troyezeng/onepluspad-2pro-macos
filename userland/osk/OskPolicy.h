@@ -128,6 +128,13 @@ static inline enum ErhaiOskAction erhai_osk_icon(bool *armed, bool valid, double
 
 // Only a settled layout names its windows. A new generation distinguishes two visits to the same layout.
 enum { kLayoutChanging, kLayoutWhole, kLayoutSplit, kLayoutHidden, kLayoutPad, kLayoutCount };
+// A hide can still have both windows on screen after shown becomes false.
+enum ErhaiRightPanel { ERHAI_RIGHT_OUT, ERHAI_RIGHT_FRONT, ERHAI_RIGHT_SLIDE };
+static inline enum ErhaiRightPanel erhai_osk_right_panel(bool pad, bool split, bool landscape, bool shown) {
+    if (pad || !split || !landscape) return ERHAI_RIGHT_OUT;
+    return shown ? ERHAI_RIGHT_FRONT : ERHAI_RIGHT_SLIDE;
+}
+
 static inline bool erhai_osk_keys_visible(uint64_t before, uint64_t after, unsigned windows) {
     const unsigned layout = before % kLayoutCount;
     return before == after && (layout == kLayoutWhole || layout == kLayoutSplit) && windows == layout;
@@ -188,6 +195,25 @@ static inline void erhai_osk_pressed(ErhaiOskRise *k, bool pointer) {
 static inline void erhai_osk_focused(ErhaiOskRise *k, bool text) {
     k->text = text;
     if (k->mode == ERHAI_OSK_AUTO) k->up = text && (k->up || !k->pointer);
+}
+
+// A new controller or a leave invalidates the query. A panel action invalidates only its visibility decision.
+typedef struct {
+    uint64_t serial;
+    bool pending;
+} ErhaiOskFocus;
+
+static inline bool erhai_osk_update_focus(ErhaiOskFocus *focus, uint64_t serial, ErhaiOskRise *rise, bool text,
+                                          uint64_t began, uint64_t interaction) {
+    if (serial != focus->serial || !focus->pending) return false;
+    focus->pending = false;
+    if (erhai_osk_current(began, interaction)) erhai_osk_focused(rise, text);
+    else rise->text = text;
+    return true;
+}
+
+static inline bool erhai_osk_ask_selection(ErhaiOskRise rise, ErhaiOskFocus focus) {
+    return !rise.up && (rise.text || focus.pending);
 }
 
 // The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
