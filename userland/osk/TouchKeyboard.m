@@ -11,9 +11,9 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <notify.h>
-#include "OskPolicy.h"
+#include "OskSession.h"
 #import "ScreenshotKeys.h"
-#include "TouchPad.h"
+#include "PadDevice.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
 static const NSTimeInterval kNextField = 0.3;
@@ -501,23 +501,12 @@ static int layoutToken(pid_t owner) {
     uint64_t requested;
     if (!observing || !applied || notify_get_state(modeToken, &requested) || requested != applied) return NO;
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    NSNumber *uid = session[(__bridge id)kCGSessionUserIDKey];
-    return erhai_osk_pad_allowed(uid && CFGetTypeID((__bridge CFTypeRef)uid) == CFNumberGetTypeID() && [uid isEqual:@(getuid())],
-                                 session[(__bridge id)kCGSessionOnConsoleKey] == (__bridge id)kCFBooleanTrue,
-                                 session[(__bridge id)kCGSessionLoginDoneKey] == (__bridge id)kCFBooleanTrue,
-                                 session[@"CGSSessionScreenIsLocked"] == (__bridge id)kCFBooleanFalse,
-                                 blocked != 0, rise.mode);
+    return erhai_osk_session_allowed((__bridge CFDictionaryRef)session, (__bridge CFNumberRef)@(getuid()), blocked != 0, rise.mode);
 }
 
 - (BOOL)padActive { return pointer != NULL; }
 - (BOOL)inputSuspended { return !shown || arranging; }
 - (uint8_t)padButtons { return pad.buttons; }
-
-typedef struct {
-    IOHIDUserDeviceRef device;
-    uint8_t before;
-    bool revoked;
-} PadOutput;
 
 static bool sendPad(void *context, PadReport report) {
     PadOutput *out = context;
@@ -668,19 +657,17 @@ static NSScreen *internalScreen(void) {
         IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&reports[i], sizeof(TouchReport));
 }
 
+static void clearKeys(void *context) {
+    Keyboard *owner = (__bridge Keyboard *)context;
+    for (KeyView *view in owner->views) [view forgetFingers];
+    [owner send:touch_release(&owner->state)];
+}
+
 - (void)letGo {
     ++interaction;
     armed = false;
     iconFinger = nil;
-    IOHIDUserDeviceRef old = pointer;
-    pointer = NULL;
-    if (old) {
-        PadOutput out = {old, pad.buttons, false};
-        pad_touch(&pad, 0, kPadCancelAll, kPadNone, 0, 0, sendPad, &out);
-    }
-    for (KeyView *view in views) [view forgetFingers];
-    [self send:touch_release(&state)];
-    if (old) IOHIDUserDeviceCancel(old);
+    pad_disconnect(&pointer, &pad, clearKeys, (__bridge void *)self);
     [self relabel];
 }
 

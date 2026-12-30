@@ -2,6 +2,9 @@
 // Host tests for touch keyboard and trackpad regions and the reports their fingers send.
 #include "../TouchKeys.h"
 #include "../TouchPad.h"
+using IOHIDUserDeviceRef = struct Pointer *;
+static void IOHIDUserDeviceCancel(IOHIDUserDeviceRef);
+#include "../PadDevice.h"
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -505,6 +508,74 @@ static void testPadErrors() {
     p.check({{1, 0, 0}, {1, 127, -127}, {1, 127, -127}, {0, 0, 0}});
 }
 
+// Stub only the platform calls. Use the keyboard's disconnect path, including the device slot.
+struct Pointer {
+    Pad pad;
+    IOHIDUserDeviceRef current = this;
+    unsigned clears = 0, cancels = 0;
+    static void clear(void *context) {
+        Pointer &p = *static_cast<Pointer *>(context);
+        assert(!p.current && !p.pad.state.buttons);
+        for (auto owner : p.pad.state.owner) assert(!owner);
+        assert(!p.pad.state.x && !p.pad.state.y);
+        ++p.clears;
+    }
+    bool disconnect() { return pad_disconnect(&current, &pad.state, clear, this); }
+};
+
+static bool sendPad(void *context, PadReport report) {
+    PadOutput &out = *static_cast<PadOutput *>(context);
+    Pointer &p = *out.device;
+    assert(!p.current && !p.clears && !p.cancels);
+    assert(!p.pad.frames.empty() && out.before == p.pad.frames.back()[0] && !out.revoked);
+    return Pad::send(&p.pad, report);
+}
+
+static void IOHIDUserDeviceCancel(IOHIDUserDeviceRef device) {
+    assert(device && !device->current && device->clears == 1);
+    ++device->cancels;
+}
+
+static void testPadDisconnect() {
+    Pointer idle;
+    assert(idle.disconnect());
+    assert(idle.clears == 1 && idle.cancels == 1);
+    idle.pad.check({});
+
+    for (bool failRelease : {false, true}) {
+        // With both buttons held, the other bit can still trigger a release if one is cleared too early.
+        for (auto [button, mask] : {std::pair{kPadPrimary, 1}, std::pair{kPadSecondary, 2}}) {
+            Pointer p;
+            p.pad.touch(1, kPadBegan, button);
+            if (failRelease) p.pad.failAt = 2;
+            assert(p.disconnect() == !failRelease);
+            assert(p.clears == 1 && p.cancels == 1);
+            p.pad.check({{mask, 0, 0}, {0, 0, 0}});
+        }
+
+        Pointer p;
+        p.pad.touch(1, kPadBegan, kPadPrimary);
+        p.pad.touch(2, kPadBegan, kPadSecondary);
+        p.pad.touch(3, kPadBegan, kPadMove, 1, 1);
+        p.pad.move(3, 1.75, 1.25);
+        if (failRelease) p.pad.failAt = 3;
+        assert(p.disconnect() == !failRelease);
+        assert(p.clears == 1 && p.cancels == 1);
+        assert(p.disconnect());
+        assert(p.clears == 2 && p.cancels == 1);
+        p.pad.check({{1, 0, 0}, {3, 0, 0}, {0, 0, 0}});
+    }
+
+    // The lift already tried to release. Disconnect must cancel without retrying that failed zero.
+    Pointer p;
+    p.pad.touch(1, kPadBegan, kPadPrimary);
+    p.pad.failAt = 2;
+    assert(p.pad.touch(1, kPadEnded) == kPadError);
+    assert(p.disconnect());
+    assert(p.cancels == 1);
+    p.pad.check({{1, 0, 0}, {0, 0, 0}});
+}
+
 int main() {
     testPadDescriptor();
     testPadLayout();
@@ -515,6 +586,7 @@ int main() {
     testPadCancel();
     testPadSingleCancellation();
     testPadErrors();
+    testPadDisconnect();
     testLayout();
     testHalves();
     testDescriptor();

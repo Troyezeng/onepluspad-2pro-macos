@@ -2,6 +2,7 @@
 // Host tests for the choice of the on-screen keyboard and HID keyboard classification.
 #include "../OskPolicy.h"
 #include "../TouchPad.h"
+#include "osk_session.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -244,15 +245,21 @@ static void testPadEligibility() {
         assert(!erhai_osk_pad_allowed(true, true, true, true, true, mode));
     }
     assert(!erhai_osk_pad_allowed(true, true, true, true, false, ERHAI_OSK_ALWAYS));
-    for (auto reason : {ERHAI_OSK_LOCKED, ERHAI_OSK_INACTIVE, ERHAI_OSK_ASLEEP}) {
+    // Pair events by index so two reasons accidentally sharing a bit are still exercised.
+    const unsigned reasons[] = {ERHAI_OSK_LOCKED, ERHAI_OSK_INACTIVE, ERHAI_OSK_ASLEEP};
+    const size_t count = sizeof reasons / sizeof reasons[0];
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned reason = reasons[i];
         unsigned blocked = 0;
         assert(erhai_osk_session(&blocked, reason, true, true));
         assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, ERHAI_OSK_AUTO));
-        for (auto other : {ERHAI_OSK_LOCKED, ERHAI_OSK_INACTIVE, ERHAI_OSK_ASLEEP}) {
-            if (reason == other) continue;
+        for (size_t j = 0; j < count; ++j) {
+            if (i == j) continue;
+            const unsigned other = reasons[j];
             assert(!erhai_osk_session(&blocked, other, true, false));
             assert(!erhai_osk_session(&blocked, other, false, false));
-            assert(blocked == static_cast<unsigned>(reason));
+            assert(blocked == reason);
+            assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, ERHAI_OSK_AUTO));
         }
         assert(!erhai_osk_session(&blocked, reason, false, false));
         assert(!blocked);
@@ -350,6 +357,7 @@ static void testIcon() {
 int main() {
     testPointerClassification();
     testPadEligibility();
+    testSessionFields();
     testLockOrdering();
     testIcon();
     testLayoutSnapshot();
