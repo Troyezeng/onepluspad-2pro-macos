@@ -8,9 +8,10 @@
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <QuartzCore/QuartzCore.h>
-#include <fcntl.h>
+#include <sys/stat.h>
 #include <mach/mach_time.h>
 #include <notify.h>
+#include "OskLayout.h"
 #include "OskSession.h"
 #import "ScreenshotKeys.h"
 #include "PadDevice.h"
@@ -112,6 +113,18 @@ static int layoutToken(pid_t owner) {
     NSString *name = [NSString stringWithFormat:@"user.uid.%u.org.erhai.osk.layout.%d", getuid(), owner];
     int token;
     return notify_register_check(name.UTF8String, &token) == NOTIFY_STATUS_OK ? token : NOTIFY_TOKEN_INVALID;
+}
+
+// Keep this inode separate from the lifetime O_EXLOCK. The file holds no data.
+static int layoutFile(BOOL publisher) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@TOUCH_KEYBOARD_ID ".layout"];
+    const int flags = publisher ? O_CREAT | O_RDWR : O_RDONLY;
+    int fd = open(path.fileSystemRepresentation, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) return -1;
+    struct stat info;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_uid == getuid() && info.st_nlink == 1) return fd;
+    close(fd);
+    return -1;
 }
 
 @interface TouchKeyboardController : IMKInputController
@@ -347,7 +360,7 @@ static int layoutToken(pid_t owner) {
     BOOL observing;
     id fingers, mice;  // the monitors of presses in other applications
     int modeToken, seenToken;
-    int layout;
+    int layout, layoutFD;
     uint64_t generation, slides;
     BOOL arranging;
     TouchState state;
@@ -391,6 +404,7 @@ static int layoutToken(pid_t owner) {
     }
     [self publish];
     layout = layoutToken(getpid());
+    layoutFD = layoutFile(YES);
     panels = @[[self newPanel], [self newPanel]];
     views = @[panels[0].contentView.subviews[0], panels[1].contentView.subviews[0]];
     putAboveLockScreen(panels);
@@ -816,8 +830,8 @@ static void clearKeys(void *context) {
 
 - (void)readMode {
     uint64_t asked = 0;
-    [self beginLayout:NO];
     [self letGo];
+    [self beginLayout:NO];
     applied = modeToken != NOTIFY_TOKEN_INVALID && !notify_get_state(modeToken, &asked) ? asked : 0;
     if ((applied & ERHAI_OSK_MODE_BITS) > ERHAI_OSK_ALWAYS) applied = 0;
     if (applied) erhai_osk_set_mode(&rise, (enum ErhaiOskMode)(asked & ERHAI_OSK_MODE_BITS));
@@ -846,15 +860,15 @@ static void clearKeys(void *context) {
 }
 
 - (void)resetInput {
-    [self beginLayout:NO];
     [self letGo];
+    [self beginLayout:NO];
     [self arrange:internalScreen() after:0];
 }
 
 // Only entry can be refused. A diagnostic failure must never keep a button down.
 - (BOOL)beginLayout:(BOOL)entering {
     const uint64_t next = generation + kLayoutCount;
-    if (layout == NOTIFY_TOKEN_INVALID || notify_set_state(layout, next) != NOTIFY_STATUS_OK) {
+    if (!erhai_layout_write(layout, &layoutFD, next)) {
         NSLog(@"cannot mark keyboard layout change");
         if (entering) return NO;
     }
@@ -868,10 +882,11 @@ static void clearKeys(void *context) {
     for (NSPanel *panel in panels) [panel displayIfNeeded];
     if (batch != generation) return;
     arranging = NO;
-    if (layout == NOTIFY_TOKEN_INVALID) return;
+    if (layout == NOTIFY_TOKEN_INVALID || layoutFD < 0) return;
     unsigned kind = !shown ? kLayoutHidden : pointer ? kLayoutPad :
                     views[0].part == kTouchWhole ? kLayoutWhole : kLayoutSplit;
-    if (notify_set_state(layout, generation + kind) != NOTIFY_STATUS_OK) NSLog(@"cannot publish keyboard layout");
+    if (panels[0].visible != shown || panels[1].visible != (kind == kLayoutSplit) ||
+        !erhai_layout_write(layout, &layoutFD, generation + kind)) NSLog(@"cannot publish keyboard layout");
 }
 
 - (void)settleAfter:(NSTimeInterval)delay {
@@ -881,8 +896,8 @@ static void clearKeys(void *context) {
         return;
     }
     NSScreen *screen = internalScreen();
-    [self beginLayout:NO];
     if (shown && (!screen || !rise.up)) [self letGo];
+    [self beginLayout:NO];
     [self arrange:screen after:delay];
 }
 
@@ -998,10 +1013,14 @@ static int printLayout(void) {
     const unsigned found = (unsigned)windows.count;
     CGRect at[2] = {CGRectZero, CGRectZero};
     if (!found || found > 2) goto uncertain;
-    const int token = layoutToken([windows[0][0] intValue]);
+    const pid_t owner = [windows[0][0] intValue];
+    const int token = layoutToken(owner), fd = layoutFile(NO);
     uint64_t before, after;
-    if (token == NOTIFY_TOKEN_INVALID || notify_get_state(token, &before) ||
-        ![windows isEqual:keyboardWindows()] || notify_get_state(token, &after)) goto uncertain;
+    const BOOL valid = erhai_layout_read(token, fd, owner, &before) && [windows isEqual:keyboardWindows()] &&
+                       erhai_layout_read(token, fd, owner, &after);
+    if (fd >= 0) close(fd);
+    if (token != NOTIFY_TOKEN_INVALID) notify_cancel(token);
+    if (!valid) goto uncertain;
     for (unsigned i = 0; i < found; ++i) {
         if (![windows[i][0] isEqual:windows[0][0]] ||
             !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)windows[i][2], &at[i]) ||

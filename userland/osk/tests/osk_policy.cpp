@@ -3,6 +3,7 @@
 #include "../OskPolicy.h"
 #include "../TouchPad.h"
 #include "osk_session.h"
+#include "osk_layout.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -406,6 +407,7 @@ int main() {
     testInterruptedHide();
     testPendingFocus();
     testLayoutSnapshot();
+    testLayoutPublication();
     testDeviceClassification();
     testLetters();
     testRules();
