@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for the choice of the on-screen keyboard and HID keyboard classification.
 #include "../OskPolicy.h"
+#include "../TouchPad.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -195,7 +196,163 @@ static void testSystemKeyboard() {
     }
 }
 
+static void testLayoutSnapshot() {
+    const uint64_t whole = kLayoutCount + kLayoutWhole, halves = kLayoutCount + kLayoutSplit;
+    const uint64_t far = whole + (uint64_t{kLayoutCount} << 32);
+    assert(!erhai_osk_keys_visible(whole, far, 1));
+    assert(!erhai_osk_keys_visible(kLayoutCount, kLayoutCount, 0));
+    assert(erhai_osk_keys_visible(whole, whole, 1));
+    assert(erhai_osk_keys_visible(halves, halves, 2));
+    assert(!erhai_osk_keys_visible(halves, halves, 1));
+    assert(!erhai_osk_keys_visible(whole, whole, 2));
+    assert(!erhai_osk_keys_visible(whole, whole + kLayoutCount, 1));
+    assert(!erhai_osk_keys_visible(whole, halves, 2));
+    assert(!erhai_osk_keys_visible(0, 0, 1));
+    assert(!erhai_osk_keys_visible(kLayoutCount, kLayoutCount, 1));
+    assert(!erhai_osk_keys_visible(kLayoutHidden, kLayoutHidden, 1));
+    assert(!erhai_osk_keys_visible(kLayoutPad, kLayoutPad, 1));
+    assert(!erhai_osk_keys_visible(kLayoutPad, kLayoutPad, kLayoutPad));
+}
+
+static void testPointerClassification() {
+    const bool keyboard = erhai_osk_types_letters(kTouchDescriptor, sizeof kTouchDescriptor);
+    const bool pointer = erhai_osk_types_letters(kPadDescriptor, sizeof kPadDescriptor);
+    assert(keyboard && !pointer);
+    // Probe both descriptors without a Built-In or Virtual short circuit. The primary usage and letters are independent.
+    assert(erhai_osk_is_external_keyboard(false, 0, 0, "USB", 1, 6, keyboard));
+    assert(!erhai_osk_is_external_keyboard(false, 0, 0, "USB", 1, 6, pointer));
+    assert(!erhai_osk_is_external_keyboard(false, 0, 0, "USB", 1, 2, keyboard));
+    assert(!erhai_osk_is_external_keyboard(false, 0, 0, "USB", 1, 2, pointer));
+    // Reusing the keyboard product would match the one slot the agent reserves for this user.
+    const char *name = "ErhaiTouchKeyboard", *mouse = ERHAI_OSK_PAD_PRODUCT("ErhaiTouchKeyboard");
+    assert(erhai_osk_streq(mouse, "ErhaiTouchKeyboard Mouse"));
+    assert(erhai_osk_is_ours(name, "42", name, "42"));
+    assert(!erhai_osk_is_ours(mouse, "42", name, "42"));
+    assert(!erhai_osk_is_ours(name, "43", name, "42"));
+    assert(!erhai_osk_is_ours(nullptr, "42", name, "42"));
+    assert(!erhai_osk_is_ours(name, nullptr, name, "42"));
+}
+
+static void testPadEligibility() {
+    // Each positive fact is false for both a negative answer and an unknown one (absent or ill-typed).
+    for (const auto mode : {ERHAI_OSK_MANUAL, ERHAI_OSK_AUTO}) {
+        assert(erhai_osk_pad_allowed(true, true, true, true, false, mode));
+        assert(!erhai_osk_pad_allowed(false, true, true, true, false, mode));
+        assert(!erhai_osk_pad_allowed(true, false, true, true, false, mode));
+        assert(!erhai_osk_pad_allowed(true, true, false, true, false, mode));
+        assert(!erhai_osk_pad_allowed(true, true, true, false, false, mode));
+        assert(!erhai_osk_pad_allowed(true, true, true, true, true, mode));
+    }
+    assert(!erhai_osk_pad_allowed(true, true, true, true, false, ERHAI_OSK_ALWAYS));
+    for (auto reason : {ERHAI_OSK_LOCKED, ERHAI_OSK_INACTIVE, ERHAI_OSK_ASLEEP}) {
+        unsigned blocked = 0;
+        assert(erhai_osk_session(&blocked, reason, true, true));
+        assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, ERHAI_OSK_AUTO));
+        for (auto other : {ERHAI_OSK_LOCKED, ERHAI_OSK_INACTIVE, ERHAI_OSK_ASLEEP}) {
+            if (reason == other) continue;
+            assert(!erhai_osk_session(&blocked, other, true, false));
+            assert(!erhai_osk_session(&blocked, other, false, false));
+            assert(blocked == static_cast<unsigned>(reason));
+        }
+        assert(!erhai_osk_session(&blocked, reason, false, false));
+        assert(!blocked);
+    }
+}
+
+static void testLockOrdering() {
+    // With a hardware keyboard the agent does not send a new mode when the screen locks.
+    ErhaiOskFacts facts = {};
+    facts.keyboard = true;
+    assert(erhai_osk_target(facts).touch == ERHAI_OSK_MANUAL);
+    facts.loginOrLocked = true;
+    assert(erhai_osk_target(facts).touch == ERHAI_OSK_MANUAL);
+    unsigned blocked = 0;
+    assert(erhai_osk_session(&blocked, ERHAI_OSK_LOCKED, true, true));
+    assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, erhai_osk_target(facts).touch));
+
+    // Without a hardware keyboard, either the lock notice or ALWAYS can arrive first.
+    facts.keyboard = false;
+    const auto mode = erhai_osk_target(facts).touch;
+    assert(mode == ERHAI_OSK_ALWAYS);
+    const uint64_t always = (ERHAI_OSK_MODE_BITS + 1) | ERHAI_OSK_ALWAYS;
+    for (bool lockFirst : {true, false}) {
+        blocked = 0;
+        ErhaiOskRise rise = {};
+        erhai_osk_set_mode(&rise, ERHAI_OSK_AUTO);
+        assert(erhai_osk_pad_allowed(true, true, true, true, blocked, rise.mode));
+        if (lockFirst) {
+            assert(erhai_osk_session(&blocked, ERHAI_OSK_LOCKED, true, true));
+            assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, rise.mode));
+        }
+        erhai_osk_set_mode(&rise, mode);
+        assert(rise.up);
+        assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, rise.mode));
+        if (!lockFirst) assert(!erhai_osk_session(&blocked, ERHAI_OSK_LOCKED, true, false));
+        assert(!erhai_osk_seen(always, always, rise.up, false));
+        assert(erhai_osk_seen(always, always, rise.up, true));
+        erhai_osk_set_mode(&rise, ERHAI_OSK_AUTO);
+        assert(!rise.up);
+        assert(!erhai_osk_pad_allowed(true, true, true, true, blocked, rise.mode));
+        assert(!erhai_osk_session(&blocked, ERHAI_OSK_LOCKED, false, false));
+        assert(erhai_osk_pad_allowed(true, true, true, true, blocked, rise.mode));
+    }
+    assert(!erhai_osk_seen(always, ERHAI_OSK_AUTO, true, true));
+    assert(!erhai_osk_seen(always, always + (uint64_t{1} << 32), true, true));
+    assert(!erhai_osk_seen(always, ERHAI_OSK_ALWAYS, true, true));  // same mode, different request
+    assert(!erhai_osk_seen(always, always, true, false));          // same window still shows the pad
+    assert(!erhai_osk_seen(always, always, false, true));
+    assert(!erhai_osk_seen(0, 0, true, true));
+    assert(!erhai_osk_seen(ERHAI_OSK_AUTO, ERHAI_OSK_AUTO, true, true));
+    assert(erhai_osk_seen(always, always, true, true));
+}
+
+static void testIcon() {
+    assert(!erhai_osk_current(1, 1 + (uint64_t{1} << 32)));
+    for (bool up : {false, true}) {
+        assert(pad_show(kPadReturn, up));
+        assert(!pad_show(kPadHide, up));
+        assert(pad_show(kPadError, up) == up);
+    }
+    const double interval = 0.5;  // test input for the user's double-click interval
+    struct Case {
+        bool shown, pad;
+        ErhaiOskAction tap, hold;
+    };
+    const Case starts[] = {
+        {false, false, ERHAI_OSK_SHOW, ERHAI_OSK_PAD},
+        {true, false, ERHAI_OSK_HIDE, ERHAI_OSK_PAD},  // whole
+        {true, false, ERHAI_OSK_HIDE, ERHAI_OSK_PAD},  // split
+        {true, true, ERHAI_OSK_HIDE, ERHAI_OSK_SHOW},
+    };
+    for (const auto &s : starts) {
+        const auto icon = [&](bool valid, double held, bool beganEligible, bool eligible) {
+            bool armed = true;
+            const auto first = erhai_osk_icon(&armed, valid, held, interval, beganEligible, eligible, s.pad, s.shown);
+            assert(!armed);
+            assert(erhai_osk_icon(&armed, true, held, interval, true, true, s.pad, s.shown) == ERHAI_OSK_IGNORE);
+            return first;
+        };
+        assert(icon(erhai_osk_current(1, 1), interval / 2, true, true) == s.tap);
+        assert(icon(true, interval / 2, false, false) == s.tap);
+        assert(icon(true, interval / 2, false, true) == s.tap);
+        assert(icon(true, interval, true, true) == s.hold);
+        assert(icon(true, interval * 2, true, true) == s.hold);
+        assert(icon(true, interval, false, true) == ERHAI_OSK_IGNORE);
+        assert(icon(true, interval, false, false) == ERHAI_OSK_IGNORE);
+        for (double held : {0.0, interval}) {
+            assert(icon(false, held, true, true) == ERHAI_OSK_IGNORE);
+            assert(icon(erhai_osk_current(1, 2), held, true, true) == ERHAI_OSK_IGNORE);
+            assert(icon(true, held, true, false) == ERHAI_OSK_IGNORE);
+        }
+    }
+}
+
 int main() {
+    testPointerClassification();
+    testPadEligibility();
+    testLockOrdering();
+    testIcon();
+    testLayoutSnapshot();
     testDeviceClassification();
     testLetters();
     testRules();

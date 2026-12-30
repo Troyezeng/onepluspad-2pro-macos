@@ -262,7 +262,7 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
 static bool isTouchKeyboard(const ExternalKeyboard *info) {
     char user[16];
     snprintf(user, sizeof(user), "%u", getuid());
-    return strcmp(info->product, TOUCH_KEYBOARD_PRODUCT) == 0 && strcmp(info->serial, user) == 0;
+    return erhai_osk_is_ours(info->product, info->serial, TOUCH_KEYBOARD_PRODUCT, user);
 }
 
 static bool addExternalKeyboard(const ExternalKeyboard *info) {

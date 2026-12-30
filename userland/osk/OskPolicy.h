@@ -72,6 +72,12 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
     return !erhai_osk_streq(transport, "Virtual");
 }
 
+// The agent tracks one keyboard per session by product and serial, regardless of the HID usage.
+#define ERHAI_OSK_PAD_PRODUCT(keyboard) keyboard " Mouse"
+static inline bool erhai_osk_is_ours(const char *product, const char *serial, const char *keyboard, const char *user) {
+    return erhai_osk_streq(product, keyboard) && erhai_osk_streq(serial, user);
+}
+
 enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 
 // What raises ErhaiTouchKeyboard: its menu bar icon alone, a finger in a text too, or nothing has to, where there is no focus to
@@ -79,11 +85,53 @@ enum ErhaiOskState { ERHAI_OSK_LEAVE, ERHAI_OSK_ON, ERHAI_OSK_OFF };
 enum ErhaiOskMode { ERHAI_OSK_MANUAL, ERHAI_OSK_AUTO, ERHAI_OSK_ALWAYS };
 enum { ERHAI_OSK_MODE_BITS = 3 };
 
+// One private bit per notification pair (erhai-osk.m lockCallback and AppKit/NSWorkspace.h:322-330).
+// A wake, activation or unlock clears only its own veto. A late lock must leave the restored keyboard up.
+enum { ERHAI_OSK_LOCKED = 1u << 0, ERHAI_OSK_INACTIVE = 1u << 1, ERHAI_OSK_ASLEEP = 1u << 2 };
+static inline bool erhai_osk_session(unsigned *blocked, unsigned reason, bool prohibit, bool pad) {
+    if (prohibit) *blocked |= reason;
+    else *blocked &= ~reason;
+    return prohibit && pad;
+}
+
+// Each session fact needs positive evidence. A missing lock flag does not establish that the screen is unlocked.
+static inline bool erhai_osk_pad_allowed(bool sameUser, bool onConsole, bool loggedIn, bool unlocked,
+                                         bool blocked, enum ErhaiOskMode mode) {
+    return sameUser && onConsole && loggedIn && unlocked && !blocked && (mode == ERHAI_OSK_MANUAL || mode == ERHAI_OSK_AUTO);
+}
+
+static inline bool erhai_osk_seen(uint64_t requested, uint64_t applied, bool shown, bool keyboardReady) {
+    return requested == applied && (requested & ERHAI_OSK_MODE_BITS) == ERHAI_OSK_ALWAYS && shown && keyboardReady;
+}
+
+static inline bool erhai_osk_current(uint64_t began, uint64_t current) {
+    return began == current;
+}
+
+enum ErhaiOskAction { ERHAI_OSK_IGNORE, ERHAI_OSK_HIDE, ERHAI_OSK_SHOW, ERHAI_OSK_PAD };
+static inline enum ErhaiOskAction erhai_osk_icon(bool *armed, bool valid, double held, double doubleClickInterval,
+                                                 bool beganEligible, bool eligible, bool pad, bool shown) {
+    const bool accept = *armed && valid;
+    *armed = false;
+    // A tap can start without pad privileges, but losing them during a press cancels the whole gesture.
+    if (!accept || (beganEligible && !eligible)) return ERHAI_OSK_IGNORE;
+    if (held < doubleClickInterval) return pad || shown ? ERHAI_OSK_HIDE : ERHAI_OSK_SHOW;
+    if (!beganEligible) return ERHAI_OSK_IGNORE;
+    return pad ? ERHAI_OSK_SHOW : ERHAI_OSK_PAD;
+}
+
 // The two notifications between erhai-osk and ErhaiTouchKeyboard, of one login session. The state of the first is the mode in the
 // low bits of the time it was set at. ErhaiTouchKeyboard makes the same number the state of the second once its window shows in
 // that mode.
 #define ERHAI_OSK_MODE_FORMAT "user.uid.%u.org.erhai.osk.mode"
 #define ERHAI_OSK_SEEN_FORMAT "user.uid.%u.org.erhai.osk.seen"
+
+// Only a settled layout names its windows. A new generation distinguishes two visits to the same layout.
+enum { kLayoutChanging, kLayoutWhole, kLayoutSplit, kLayoutHidden, kLayoutPad, kLayoutCount };
+static inline bool erhai_osk_keys_visible(uint64_t before, uint64_t after, unsigned windows) {
+    const unsigned layout = before % kLayoutCount;
+    return before == after && (layout == kLayoutWhole || layout == kLayoutSplit) && windows == layout;
+}
 
 typedef struct {
     bool switchControl;  // it draws a keyboard of its own
