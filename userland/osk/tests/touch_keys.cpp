@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for where the touch keyboard's keys are and what fingers on them send.
+// Host tests for touch keyboard and trackpad regions and the reports their fingers send.
 #include "../TouchKeys.h"
+#include "../TouchPad.h"
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <set>
+#include <utility>
 #include <vector>
 
 enum : unsigned { kA = 0x04, kB = 0x05, kShift = 0xe1, kRightShift = 0xe5, kOption = 0xe2, kCommand = 0xe3 };
@@ -243,7 +246,275 @@ static void testShortcut() {
     assert(h.idle());
 }
 
+static void testPadDescriptor() {
+    // Decode the input items as a consumer would (HID 1.11, B.2).
+    int page = -1, first = -1, last = -1, low = 0, high = 0;
+    unsigned depth = 0, inputs = 0, size = 0, count = 0, bits = 0;
+    std::vector<int> usages;
+    for (size_t i = 0; i < sizeof(kPadDescriptor);) {
+        const unsigned item = kPadDescriptor[i++];
+        assert(item == 0xc0 || ((item & 3) == 1 && i < sizeof(kPadDescriptor)));
+        const int value = item == 0xc0 ? 0 : kPadDescriptor[i++];
+        switch (item) {
+            case 0x05: page = value; break;
+            case 0x09: usages.push_back(value); break;
+            case 0x19: first = value; break;
+            case 0x29: last = value; break;
+            case 0x15: low = int8_t(value); break;
+            case 0x25: high = int8_t(value); break;
+            case 0x75: size = value; break;
+            case 0x95: count = value; break;
+            case 0xa1:
+                assert(page == 1 && usages.size() == 1);
+                if (depth == 0) assert(usages.front() == 2 && value == 1);  // Mouse application
+                else assert(depth == 1 && usages.front() == 1 && value == 0);  // Physical pointer
+                ++depth;
+                usages.clear();
+                break;
+            case 0xc0:
+                assert(depth);
+                --depth;
+                break;
+            case 0x81:
+                assert(depth == 2);
+                if (inputs == 0) {
+                    assert(page == 9 && first == 1 && last == 3 && low == 0 && high == 1);
+                    assert(size == 1 && count == 3 && value == 2);
+                } else if (inputs == 1) {
+                    assert(bits == 3 && size * count == 5 && (value & 1));
+                } else {
+                    assert(bits == 8 && page == 1 && usages == (std::vector<int>{0x30, 0x31}));
+                    assert(low == -127 && high == 127 && size == 8 && count == 2 && value == 6);
+                }
+                bits += size * count;
+                ++inputs;
+                usages.clear();
+                break;
+            default: assert(!"unexpected HID item");
+        }
+    }
+    assert(depth == 0 && inputs == 3 && bits == 24 && sizeof(PadReport) == 3);
+}
+
+static void testPadLayout() {
+    for (float w : {1200.f, 1696.f}) {
+        const float h = touch_height(w, 1200);
+        const TouchRect right = touch_rect(keyOf(kTouchRight), kTouchWhole, w, h);
+        const TouchRect hide = touch_rect(keyOf(kTouchHide), kTouchWhole, w, h);
+        assert(pad_hit(0, 0, w, h) == kPadMove);
+        assert(pad_hit(w - 1, right.y - 1, w, h) == kPadMove);
+        assert(pad_hit(w / 2 - 1, right.y, w, h) == kPadPrimary);
+        assert(pad_hit(w / 2, right.y, w, h) == kPadSecondary);
+        assert(pad_hit(right.x - 1, h - 1, w, h) == kPadSecondary);
+        assert(pad_hit(right.x, h - 1, w, h) == kPadReturn);
+        assert(pad_hit(hide.x, h - 1, w, h) == kPadHide);
+        assert(pad_hit(-1, 0, w, h) == kPadNone && pad_hit(w, h - 1, w, h) == kPadNone);
+        assert(pad_hit(0, h, w, h) == kPadNone && pad_hit(0, -1, w, h) == kPadNone);
+    }
+}
+
+struct Pad {
+    TouchPad state = {};
+    std::vector<std::array<int, 3>> frames;
+    size_t failAt = 0;
+    static bool send(void *context, PadReport report) {
+        Pad &p = *static_cast<Pad *>(context);
+        const auto *b = reinterpret_cast<const unsigned char *>(&report);
+        assert(!(b[0] & ~3) && b[1] != 0x80 && b[2] != 0x80);
+        p.frames.push_back({b[0], int8_t(b[1]), int8_t(b[2])});
+        return p.frames.size() != p.failAt;
+    }
+    PadRole touch(unsigned id, PadPhase phase, PadRole hit = kPadNone, double x = 0, double y = 0) {
+        return pad_touch(&state, id, phase, hit, x, y, send, this);
+    }
+    void move(unsigned id, double x, double y) { assert(touch(id, kPadMoved, kPadMove, x, y) == kPadNone); }
+    void check(std::initializer_list<std::array<int, 3>> expected) {
+        assert(frames == decltype(frames)(expected));
+        frames.clear();
+    }
+};
+
+static void testPadHandoff(bool newFirst) {
+    Pad p;
+    uintptr_t seen = 0;
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadMove, 10, 10);
+    p.move(2, 14, 8);
+    // Two callbacks for one event. An unordered set can present either finger first.
+    PadPhase changes[] = {kPadEnded, kPadBegan};
+    if (newFirst) std::swap(changes[0], changes[1]);
+    for (unsigned i = 0; i < 2; ++i) {
+        const bool fresh = pad_event(&seen, 42);
+        assert(fresh == (i == 0));
+        if (!fresh) continue;
+        for (PadPhase phase : kPadOrder) {
+            for (PadPhase change : changes) {
+                if (change != phase) continue;
+                if (phase == kPadEnded) p.touch(2, phase);
+                else p.touch(3, phase, kPadMove, 900, 100);
+            }
+        }
+    }
+    assert(pad_event(&seen, 43));
+    // Replay a stream of distinct event identifiers with a callback for each phase.
+    for (unsigned event = 1; event < 1000; ++event) {
+        assert(pad_event(&seen, event));
+        for (unsigned copy = 0; copy < sizeof(kPadOrder) / sizeof(*kPadOrder); ++copy)
+            assert(!pad_event(&seen, event));
+    }
+    p.touch(4, kPadBegan, kPadMove);
+    p.move(4, 12, 20);
+    p.move(2, 10, 12);
+    p.move(3, 897, 101);
+    p.touch(3, kPadCancelled);
+    p.touch(1, kPadEnded);
+    p.check({{1, 0, 0}, {1, 4, -2}, {1, -3, 1}, {0, 0, 0}});
+}
+
+static void testPadButtons() {
+    Pad p;
+    p.touch(1, kPadBegan, kPadSecondary);
+    p.touch(1, kPadEnded);
+    p.check({{2, 0, 0}, {0, 0, 0}});
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadSecondary);
+    p.touch(2, kPadCancelled);
+    p.touch(1, kPadEnded);
+    p.check({{1, 0, 0}, {3, 0, 0}, {1, 0, 0}, {0, 0, 0}});
+}
+
+static void testPadMovement() {
+    for (int sign : {-1, 1}) {
+        for (int dx : {127, 128, 300}) {
+            const int dy = dx == 300 ? -260 : -dx;
+            Pad p;
+            p.touch(1, kPadBegan, kPadPrimary);
+            p.check({{1, 0, 0}});
+            p.touch(2, kPadBegan, kPadMove, 400, 300);
+            p.move(2, 400 + sign * dx, 300 + sign * dy);
+            int sumX = 0, sumY = 0;
+            for (auto r : p.frames) {
+                assert(r[0] == 1 && (r[1] || r[2]));
+                sumX += r[1];
+                sumY += r[2];
+            }
+            assert(sumX == dx * sign && sumY == dy * sign);
+        }
+    }
+    Pad p;
+    p.touch(1, kPadBegan, kPadMove, 5, 5);
+    for (int i = 1; i <= 4; ++i) p.move(1, 5 + i * .25, 5 - i * .25);
+    p.check({{0, 1, -1}});
+}
+
+static void testPadCancel() {
+    Pad p;
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadMove);
+    p.move(2, .75, .75);
+    p.touch(0, pad_phase(kPadCancelled, false));
+    p.check({{1, 0, 0}, {0, 0, 0}});
+    p.touch(0, kPadCancelAll);
+    p.move(2, 2, 2);
+    p.touch(1, kPadEnded);
+    p.touch(2, kPadBegan, kPadMove, 10, 10);
+    p.move(2, 10.5, 10.5);
+    p.touch(2, kPadEnded);
+    for (const auto role : {kPadReturn, kPadHide}) {
+        p.touch(1, kPadBegan, role);
+        assert(p.touch(1, kPadCancelled, role) == kPadNone);
+        assert(p.touch(1, kPadEnded, role) == kPadNone);
+        p.touch(1, kPadBegan, role);
+        assert(p.touch(1, kPadEnded, kPadMove) == kPadNone);
+        p.touch(1, kPadBegan, role);
+        assert(p.touch(1, pad_phase(kPadEnded, false), role) == role);
+    }
+    p.check({});
+}
+
+static void testPadSingleCancellation() {
+    Pad p;
+    for (const auto control : {kPadReturn, kPadHide}) {
+        p.touch(1, kPadBegan, kPadPrimary);
+        p.touch(2, kPadBegan, kPadMove, 1, 1);
+        p.touch(3, kPadBegan, control);
+        p.move(2, 1.75, .25);
+        assert(p.touch(2, pad_phase(kPadCancelled, true)) == kPadNone);
+        // Cancellation wins over an end of the same control in the same event.
+        for (PadPhase phase : kPadOrder) {
+            if (phase == kPadEnded || phase == kPadCancelled)
+                assert(p.touch(3, pad_phase(phase, true), control) == kPadNone);
+        }
+        p.touch(4, kPadBegan, kPadMove, 600, 100);
+        p.move(2, 0, 0);
+        p.move(4, 600.5, 99.5);
+        p.check({{1, 0, 0}});
+        p.move(4, 601, 99);
+        assert(p.touch(4, kPadEnded, control) == kPadNone);
+        p.touch(1, kPadCancelled);
+        p.touch(1, kPadEnded);
+        p.check({{1, 1, -1}, {0, 0, 0}});
+    }
+
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadSecondary);
+    p.touch(3, kPadBegan, kPadReturn);
+    p.touch(4, kPadBegan, kPadHide);
+    p.touch(1, pad_phase(kPadCancelled, false));
+    assert(p.touch(3, kPadEnded, kPadReturn) == kPadNone);
+    assert(p.touch(4, kPadEnded, kPadHide) == kPadNone);
+    p.touch(0, kPadCancelAll);
+    p.check({{1, 0, 0}, {3, 0, 0}, {0, 0, 0}});
+}
+
+static void testPadErrors() {
+    Pad p;
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadMove);
+    p.failAt = 2;
+    assert(p.touch(2, kPadMoved, kPadMove, 300, 0) == kPadError);
+    p.check({{1, 0, 0}, {1, 127, 0}});
+    p.failAt = 1;
+    assert(p.touch(0, kPadCancelAll) == kPadError);
+    assert(p.touch(0, kPadCancelAll) == kPadNone);
+    p.check({{0, 0, 0}});
+    assert(p.touch(1, kPadBegan, kPadSecondary) == kPadError);
+    assert(p.touch(0, kPadCancelAll) == kPadNone);
+    p.check({{2, 0, 0}, {0, 0, 0}});
+
+    // A failed partial release leaves the other button down. A failed zero is never retried.
+    p.failAt = 3;
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadSecondary);
+    assert(p.touch(1, kPadCancelled) == kPadError);
+    assert(p.touch(0, kPadCancelAll) == kPadNone);
+    p.touch(2, kPadEnded);
+    p.check({{1, 0, 0}, {3, 0, 0}, {2, 0, 0}, {0, 0, 0}});
+    p.failAt = 2;
+    p.touch(1, kPadBegan, kPadPrimary);
+    assert(p.touch(1, kPadEnded) == kPadError);
+    p.touch(0, kPadCancelAll);
+    p.check({{1, 0, 0}, {0, 0, 0}});
+
+    // Fail the second packet of a three-packet move. Only the release can follow.
+    p.failAt = 3;
+    p.touch(1, kPadBegan, kPadPrimary);
+    p.touch(2, kPadBegan, kPadMove);
+    assert(p.touch(2, kPadMoved, kPadMove, 300, -260) == kPadError);
+    p.touch(0, kPadCancelAll);
+    p.check({{1, 0, 0}, {1, 127, -127}, {1, 127, -127}, {0, 0, 0}});
+}
+
 int main() {
+    testPadDescriptor();
+    testPadLayout();
+    testPadHandoff(false);
+    testPadHandoff(true);
+    testPadButtons();
+    testPadMovement();
+    testPadCancel();
+    testPadSingleCancellation();
+    testPadErrors();
     testLayout();
     testHalves();
     testDescriptor();
